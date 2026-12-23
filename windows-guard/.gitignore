@@ -1,0 +1,8 @@
+# Local DPAPI credentials, runtime state & logs
+creds.xml
+*.xml
+*.log
+*.log.*
+*.tmp
+state.json
+config.json
