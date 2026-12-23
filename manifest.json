@@ -1,9 +1,14 @@
 {
   "manifest_version": 3,
   "name": "RVCE WiFi Auto-Login",
-  "version": "2.4.0",
-  "description": "Autonomous State-Machine Auto-Login and Session Refresh Engine for RVCE WiFi (Sophos & Fortinet)",
-  "permissions": ["storage", "scripting"],
+  "version": "2.5.0",
+  "description": "Autonomous Auto-Login, Keepalive & Multi-Day Retry Engine for RVCE WiFi on Edge and Chrome (Sophos & Fortinet)",
+  "permissions": ["storage", "scripting", "alarms"],
+  "host_permissions": [
+    "*://rvce-fw.rvce.edu.in/*",
+    "*://172.16.0.4/*",
+    "*://172.16.0.2/*"
+  ],
   "optional_host_permissions": ["*://*/*"],
   "icons": {
     "16": "icons/icon-16.png",

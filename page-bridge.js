@@ -1,4 +1,4 @@
-// RVCE WiFi Auto-Login Page Bridge (Main World Context) (v2.4.0)
+// RVCE WiFi Auto-Login Page Bridge (Main World Context) (v2.5.0)
 // Created by Mr. Shashanka Jois, CSE student at RVCE(batch 2027). email: shasedujois@gmail.com LinkedIn: https://www.linkedin.com/in/shashanka-jois-chessmate/
 
 (function () {
@@ -15,15 +15,38 @@
     }
   } catch (e) {}
 
-  console.log("[RVCE Page Bridge v2.4.0] Initialized in page main world context.");
+  console.log("[RVCE Page Bridge v2.5.0] Initialized in page main world context.");
 
-  // Cleanly neutralize Sophos onbeforeunload logout beacon in main world
-  try {
-    window.onbeforeunload = null;
-  } catch (e) {}
+  // Sophos's httpclient.js assigns window.onbeforeunload AFTER document_start.
+  // Clear it now AND again on DOMContentLoaded/load/beforeunload/actions.
+  function neutralizeUnloadLogout() {
+    try {
+      window.onbeforeunload = null;
+    } catch (e) {}
+  }
 
-  // Handle Login Event from isolated content script
+  neutralizeUnloadLogout();
+  document.addEventListener("DOMContentLoaded", neutralizeUnloadLogout);
+  window.addEventListener("load", neutralizeUnloadLogout);
+
+  function extractXmlTag(xmlText, tagName) {
+    if (!xmlText || typeof xmlText !== "string") return "";
+    const re = new RegExp(
+      `<${tagName}>\\s*(?:<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>|([\\s\\S]*?))\\s*</${tagName}>`,
+      "i"
+    );
+    const match = xmlText.match(re);
+    if (!match) return "";
+    return (match[1] !== undefined ? match[1] : match[2] || "").trim();
+  }
+
+  function dispatchRefreshResult(detail) {
+    window.dispatchEvent(new CustomEvent("RVCE_LIVE_REFRESH_RESULT", { detail }));
+  }
+
+  // Handle Login Event from isolated content script (no passwords cross this bridge)
   window.addEventListener("RVCE_TRIGGER_LOGIN", function () {
+    neutralizeUnloadLogout();
     console.log("[RVCE Page Bridge] Received RVCE_TRIGGER_LOGIN event.");
 
     // 1. Sophos Native Method
@@ -56,17 +79,45 @@
   });
 
   // Handle Keepalive Refresh Event from isolated content script
-  window.addEventListener("RVCE_TRIGGER_REFRESH", function () {
+  window.addEventListener("RVCE_TRIGGER_REFRESH", function (ev) {
+    neutralizeUnloadLogout();
     console.log("[RVCE Page Bridge] Received RVCE_TRIGGER_REFRESH event.");
-    try {
-      if (typeof sendLiveRequest === "function") {
-        console.log("[RVCE Page Bridge] Invoking native Sophos sendLiveRequest()...");
-        sendLiveRequest();
-        window.dispatchEvent(new CustomEvent("RVCE_LIVE_REFRESH_OK"));
-        return;
-      }
-    } catch (e) {}
 
+    const isSophos =
+      window.location.href.includes("httpclient.html") ||
+      Boolean(document.getElementById("loginbutton"));
+
+    if (isSophos) {
+      const fallbackUser = (document.getElementById("username") || {}).value || "";
+      const rawUser = (ev && ev.detail && ev.detail.username) ? ev.detail.username : fallbackUser;
+      const escapedLower = String(rawUser).replace(/'/g, "''").toLowerCase();
+      const pingUrl = `/live?mode=192&username=${encodeURIComponent(escapedLower)}&a=${Date.now()}&producttype=0`;
+
+      fetch(pingUrl, { method: "GET", cache: "no-store" })
+        .then((res) => res.text())
+        .then((xml) => {
+          const ack = extractXmlTag(xml, "ack").toLowerCase();
+          const message = extractXmlTag(xml, "livemessage");
+          if (ack === "ack" || ack === "live_off") {
+            window.dispatchEvent(new CustomEvent("RVCE_LIVE_REFRESH_OK"));
+          }
+          dispatchRefreshResult({ ok: true, ack, message });
+        })
+        .catch((err) => {
+          // Fallback to native Sophos sendLiveRequest() if fetch encountered an issue
+          try {
+            if (typeof sendLiveRequest === "function" && fallbackUser) {
+              sendLiveRequest();
+              dispatchRefreshResult({ ok: false, ack: "fallback", message: err.message || "fetch error" });
+              return;
+            }
+          } catch (e) {}
+          dispatchRefreshResult({ ok: false, ack: "error", message: err.message || "network error" });
+        });
+      return;
+    }
+
+    // Non-Sophos (Fortinet / generic keepalive page)
     try {
       window.location.reload();
     } catch (e) {}

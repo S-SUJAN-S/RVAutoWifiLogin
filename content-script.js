@@ -1,26 +1,40 @@
 /**
- * RVCE WiFi Auto-Login State Machine Engine (v2.4.0)
- * 
+ * RVCE WiFi Auto-Login State Machine Engine (v2.5.0)
+ *
  * Multi-Gateway Reactive Engine:
  * - Official RVCE Sophos Portal (rvce-fw.rvce.edu.in:8090 / 172.16.0.4:8090, httpclient.html)
  * - Fortinet FortiGate Captive Portal (172.16.0.2:1003, /keepalive, /fgtauth)
  * - Generic Captive Portals
- * 
+ *
  * States:
- * 1. COLD_START_LOGIN : First connect / laptop boot. Prompts user with "Auto-Continue" green banner.
- * 2. SESSION_ACTIVE   : On active session (/keepalive or httpclient.html logged in). Displays countdown pill.
- * 3. AUTO_RECONNECT   : On login page with session armed. Automatically fills and signs in (zero-click).
- * 4. LOGOUT_RECOVERY  : On "successfully log out" page. Cancels hung sockets via window.stop() & watchdog recovery.
- * 
+ * 1. COLD_START_LOGIN : First connect / laptop boot (when persistentMode is off). Waits for 1 click.
+ * 2. SESSION_ACTIVE   : On active session (/keepalive or httpclient.html logged in). Verifies /live ack & updates lastKeepalive.
+ * 3. AUTO_RECONNECT   : On login page while armed (or persistentMode on). Auto-fills and retries with backoff.
+ * 4. LOGOUT_RECOVERY  : On "successfully log out" page. Runs a true multi-endpoint watchdog loop until restored.
+ *
  * Created by Mr. Shashanka Jois, CSE student at RVCE(batch 2027). email: shasedujois@gmail.com LinkedIn: https://www.linkedin.com/in/shashanka-jois-chessmate/
  */
 
 (function () {
   "use strict";
 
-  console.log("[RVCE Auto-Login Engine v2.4.0] Initializing on:", window.location.href);
+  console.log("[RVCE Auto-Login Engine v2.5.0] Initializing on:", window.location.href);
 
-  // Ensure Page Bridge is injected into the DOM (Main World context) if not already loaded via manifest MAIN world
+  const DEFAULT_REFRESH_MINUTES = 3; // Matches live Sophos liveReqTimeInJS = 180s
+  const SESSION_ARM_TTL_MS = 12 * 3600 * 1000;
+  const CONNECT_BACKOFF_SECONDS = [10, 20, 40, 60];
+  const TRANSIENT_BACKOFF_SECONDS = [30, 60, 120];
+  const LOGOUT_RETRY_SECONDS = [3, 5, 10];
+  const RECOVERY_ENDPOINTS = [
+    "http://1.1.1.1",
+    "http://connectivitycheck.gstatic.com/generate_204",
+    "http://1.0.0.1",
+    "http://www.msftconnecttest.com/redirect"
+  ];
+
+  const PERMANENT_AUTH_ERROR_RE = /invalid\s+(user\s*name|user|pass\s*word|pass|cred)|incorrect\s+(user\s*name|user|pass\s*word|pass|cred)|wrong\s+(user\s*name|user|pass\s*word|pass|cred)|bad\s+password|authentication\s+failed|login\s+failed|account\s+(is\s+|has\s+been\s+|was\s+)?(disabled|locked|expired|suspended)|not\s+registered|access\s+denied/i;
+  const TRANSIENT_AUTH_ERROR_RE = /maximum\s+login\s+limit|limit\s+reached|already\s+logged\s+in|too\s+many\s+(sessions|requests|attempts|logins)|try\s+again|server\s+(busy|error|unavailable)|timed?\s*out|temporary|please\s+wait|network\s+error/i;
+
   function ensureBridgeLoaded() {
     if (
       document.getElementById("rvce-page-bridge") ||
@@ -42,12 +56,36 @@
   ensureBridgeLoaded();
 
   // --- Helper Selectors & Utilities ---
-  // Created by Mr. Shashanka Jois, CSE student at RVCE(batch 2027). email: shasedujois@gmail.com LinkedIn: https://www.linkedin.com/in/shashanka-jois-chessmate/
+  function extractXmlTag(xmlText, tagName) {
+    if (!xmlText || typeof xmlText !== "string") return "";
+    const re = new RegExp(
+      `<${tagName}>\\s*(?:<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>|([\\s\\S]*?))\\s*</${tagName}>`,
+      "i"
+    );
+    const match = xmlText.match(re);
+    if (!match) return "";
+    return (match[1] !== undefined ? match[1] : match[2] || "").trim();
+  }
+
   function isVisible(el) {
     if (!el) return false;
     return !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length) &&
       window.getComputedStyle(el).display !== "none" &&
       window.getComputedStyle(el).visibility !== "hidden";
+  }
+
+  function isSophosContext() {
+    return window.location.href.includes("httpclient.html") || Boolean(document.getElementById("loginbutton"));
+  }
+
+  function notifyToolbar(state) {
+    try {
+      if (chrome.runtime && chrome.runtime.sendMessage) {
+        chrome.runtime.sendMessage({ action: "setToolbarState", state }, () => {
+          void chrome.runtime.lastError;
+        });
+      }
+    } catch (e) {}
   }
 
   function findUsernameField() {
@@ -90,13 +128,7 @@
     return document.querySelector(selectors.join(", "));
   }
 
-  /**
-   * Universal Login / Sign-In Button Finder
-   * Multi-tier algorithm prioritizing Sophos, Fortinet, and custom portals.
-   * Strictly excludes "Sign out" / "Logout" buttons.
-   */
   function findLoginButton() {
-    // Tier 1: Dedicated ID & Known Gateway Selectors
     const dedicatedSelectors = [
       "#loginbutton",
       "a[href*='submitRequest']",
@@ -125,7 +157,6 @@
       }
     }
 
-    // Tier 2: Broad Semantic Candidate Search
     const broadQuery = "button, input[type='submit'], input[type='button'], a.button, a.btn, div.button, div.btn, span.button, span.btn, [role='button'], a[href*='submitRequest'], a[href*='login'], a[href^='javascript:']";
     const candidates = Array.from(document.querySelectorAll(broadQuery));
 
@@ -139,7 +170,6 @@
         ""
       ).trim().toLowerCase();
 
-      // Reject logout / cancel buttons
       if (/sign[\s-]?out|log[\s-]?out|disconnect|cancel/i.test(text)) {
         return false;
       }
@@ -159,7 +189,6 @@
 
     if (matchedCandidate) return matchedCandidate;
 
-    // Tier 3: Form-Associated Submit Button
     const userField = findUsernameField();
     const form = userField ? userField.closest("form") : null;
     if (form) {
@@ -172,7 +201,6 @@
       }
     }
 
-    // Tier 4: Global First Submit Button (excluding logout)
     const genericSubmit = document.querySelector("button[type='submit'], input[type='submit']");
     if (genericSubmit) {
       const text = (genericSubmit.innerText || genericSubmit.value || "").trim().toLowerCase();
@@ -184,11 +212,6 @@
     return null;
   }
 
-  /**
-   * Universal Submit Trigger
-   * Fully CSP-compliant: Communicates with page-bridge in Main World to invoke native submitRequest().
-   * NEVER triggers programmatic navigation on javascript: URLs, avoiding Chrome Extension CSP errors.
-   */
   function triggerUniversalSubmit(loginButton) {
     console.log("[RVCE Auto-Login] Dispatching universal submit...");
 
@@ -196,21 +219,19 @@
       document.documentElement && document.documentElement.dataset.rvceBridgeReady === "1"
     );
 
-    // 1. Dispatch DOM event to Main World bridge
     window.dispatchEvent(new CustomEvent("RVCE_TRIGGER_LOGIN"));
 
-    // 2. Only fall back to background service worker execution if Main World bridge isn't confirmed ready
     if (!bridgeReady) {
       try {
         if (chrome.runtime && chrome.runtime.sendMessage) {
           chrome.runtime.sendMessage({ action: "executeInMainWorld" }, (res) => {
+            void chrome.runtime.lastError;
             console.log("[RVCE Auto-Login] Background main world execution ACK:", res);
           });
         }
       } catch (e) {}
     }
 
-    // 3. For standard buttons / inputs (NOT javascript: links), dispatch standard clicks
     if (loginButton) {
       const parentLink = loginButton.closest("a");
       const isJavascriptLink = (
@@ -218,7 +239,6 @@
         (parentLink && (parentLink.getAttribute("href") || "").toLowerCase().startsWith("javascript:"))
       );
 
-      // Do NOT invoke .click() on javascript: URLs from isolated world to prevent CSP violations
       if (!isJavascriptLink) {
         try {
           loginButton.focus();
@@ -227,7 +247,6 @@
       }
     }
 
-    // 4. Form submit fallback (for classic form-based portals like Fortinet)
     const userField = findUsernameField();
     const form = (loginButton ? loginButton.closest("form") : null) || (userField ? userField.closest("form") : null);
     if (form) {
@@ -252,7 +271,6 @@
   }
 
   // --- Page Classification ---
-  // Created by Mr. Shashanka Jois, CSE student at RVCE(batch 2027). email: shasedujois@gmail.com LinkedIn: https://www.linkedin.com/in/shashanka-jois-chessmate/
   function isLogoutPage() {
     const text = document.body ? document.body.innerText.toLowerCase() : "";
     const url = window.location.href.toLowerCase();
@@ -273,7 +291,6 @@
     const url = window.location.href.toLowerCase();
     const text = document.body ? document.body.innerText.toLowerCase() : "";
 
-    // 1. Sophos Captive Portal Active Session Detection
     const credsEl = document.getElementById("credentials");
     const loggedinMsgEl = document.getElementById("loggedin-message");
     const loggedinViewEl = document.getElementById("loggedin-view");
@@ -291,20 +308,15 @@
       loginBtnText === "sign out"
     );
 
-    if (isSophosActive) {
-      return true;
-    }
+    if (isSophosActive) return true;
 
-    // 2. Fortinet & Standard Captive Portal Active Session Detection
-    const isFortinetActive = (
+    return (
       url.includes("/keepalive") ||
       text.includes("secure operations center") ||
       text.includes("session monitor") ||
       text.includes("authentication refresh cycle") ||
       text.includes("session active")
     );
-
-    return isFortinetActive;
   }
 
   function isLoginPage() {
@@ -328,29 +340,37 @@
     return true;
   }
 
-  function hasAuthError() {
-    const text = document.body ? document.body.innerText.toLowerCase() : "";
+  function getAuthErrorInfo() {
     const statusEl = document.getElementById("statusmessage");
-    const statusText = statusEl ? (statusEl.innerText || "").trim().toLowerCase() : "";
-    // Note: Sophos validateLogin() sets statusmessage className="red" with empty string "" even on valid input
+    const statusText = statusEl ? (statusEl.innerText || "").trim() : "";
+    const statusLower = statusText.toLowerCase();
+    const bodyText = document.body ? document.body.innerText : "";
     const statusIsRedWithError = Boolean(statusEl && statusEl.className.includes("red") && statusText.length > 0);
 
-    return (
+    const combined = `${statusText} ${bodyText}`;
+
+    const hasSignal =
       statusIsRedWithError ||
-      statusText.includes("fail") ||
-      statusText.includes("invalid") ||
-      statusText.includes("limit reached") ||
-      statusText.includes("incorrect") ||
-      text.includes("invalid username or password") ||
-      text.includes("authentication failed") ||
-      text.includes("login failed") ||
-      text.includes("bad password") ||
-      text.includes("maximum login limit")
-    );
+      statusLower.includes("fail") ||
+      statusLower.includes("invalid") ||
+      statusLower.includes("limit reached") ||
+      statusLower.includes("incorrect") ||
+      PERMANENT_AUTH_ERROR_RE.test(statusText) ||
+      TRANSIENT_AUTH_ERROR_RE.test(statusText) ||
+      /invalid username or password|authentication failed|login failed|bad password|maximum login limit/i.test(bodyText);
+
+    if (!hasSignal) return null;
+
+    if (TRANSIENT_AUTH_ERROR_RE.test(statusText) || TRANSIENT_AUTH_ERROR_RE.test(combined)) {
+      return { kind: "transient", text: statusText || "Transient portal error / login limit" };
+    }
+    if (PERMANENT_AUTH_ERROR_RE.test(statusText) || PERMANENT_AUTH_ERROR_RE.test(combined)) {
+      return { kind: "permanent", text: statusText || "Invalid username or password" };
+    }
+    return { kind: "transient", text: statusText || "Portal rejected login temporarily" };
   }
 
   // --- UI Components ---
-  // Created by Mr. Shashanka Jois, CSE student at RVCE(batch 2027). email: shasedujois@gmail.com LinkedIn: https://www.linkedin.com/in/shashanka-jois-chessmate/
   function injectTopBanner(text, backgroundColor = "#28a745", cursor = "pointer") {
     let banner = document.getElementById("rvce-auto-banner");
     if (!banner) {
@@ -368,14 +388,15 @@
       backgroundColor: backgroundColor,
       color: "#ffffff",
       textAlign: "center",
-      padding: "12px 0",
-      fontSize: "16px",
+      padding: "12px 16px",
+      boxSizing: "border-box",
+      fontSize: "15px",
       fontWeight: "bold",
       fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
       cursor: cursor,
       zIndex: "999999",
       boxShadow: "0 2px 8px rgba(0,0,0,0.3)",
-      letterSpacing: "0.5px",
+      letterSpacing: "0.3px",
       userSelect: "none",
       transition: "background-color 0.2s ease"
     });
@@ -388,7 +409,7 @@
     if (banner) banner.remove();
   }
 
-  function injectKeepaliveBadge(remainingSeconds, onManualRefresh, gatewayName = "") {
+  function injectKeepaliveBadge(remainingSeconds, onManualRefresh, gatewayName = "", statusNote = "") {
     let badge = document.getElementById("rvce-keepalive-badge");
     if (!badge) {
       badge = document.createElement("div");
@@ -417,6 +438,7 @@
       badge.appendChild(textSpan);
 
       const refreshBtn = document.createElement("button");
+      refreshBtn.id = "rvce-badge-refresh";
       refreshBtn.textContent = "↻ Refresh";
       Object.assign(refreshBtn.style, {
         background: "rgba(255,255,255,0.25)",
@@ -443,11 +465,12 @@
 
     const textSpan = document.getElementById("rvce-badge-text");
     if (textSpan) {
-      const minutes = Math.floor(remainingSeconds / 60);
-      const seconds = remainingSeconds % 60;
+      const minutes = Math.floor(Math.max(0, remainingSeconds) / 60);
+      const seconds = Math.max(0, remainingSeconds) % 60;
       const formatted = `${minutes}:${seconds < 10 ? "0" : ""}${seconds}`;
       const gwLabel = gatewayName ? ` [${gatewayName}]` : "";
-      textSpan.textContent = `🛡️ RVCE Keepalive Active${gwLabel} • Refresh in ${formatted}`;
+      const note = statusNote ? ` • ${statusNote}` : "";
+      textSpan.textContent = `RVCE Keepalive Active${gwLabel}${note} • Refresh in ${formatted}`;
     }
   }
 
@@ -456,8 +479,44 @@
     if (badge) badge.remove();
   }
 
+  // --- Timers & State ---
+  let currentState = null; // "LOGIN", "ACTIVE", "LOGOUT"
+  let debouncedStateCheck = null;
+  let activeCountdownInterval = null;
+  let activeConnectingTimeout = null;
+  let activeRetryTimer = null;
+  let activeLogoutTimer = null;
+  let connectAttemptCount = 0;
+  let transientRetryCount = 0;
+  let lastKeepaliveTriggerMs = 0;
+  let activeRefreshFn = null;
+  let activeExecuteLoginFn = null;
+  let lastKnownAuthErrorKey = "";
+  let cachedGatewayLabel = "";
+  let cachedRefreshNote = "";
+  let cachedIntervalMinutes = DEFAULT_REFRESH_MINUTES;
+  let remainingSeconds = DEFAULT_REFRESH_MINUTES * 60;
+
+  function clearAllActionTimers() {
+    if (activeCountdownInterval) {
+      clearInterval(activeCountdownInterval);
+      activeCountdownInterval = null;
+    }
+    if (activeConnectingTimeout) {
+      clearTimeout(activeConnectingTimeout);
+      activeConnectingTimeout = null;
+    }
+    if (activeRetryTimer) {
+      clearTimeout(activeRetryTimer);
+      activeRetryTimer = null;
+    }
+    if (activeLogoutTimer) {
+      clearTimeout(activeLogoutTimer);
+      activeLogoutTimer = null;
+    }
+  }
+
   // --- Perform Login Routine ---
-  // Created by Mr. Shashanka Jois, CSE student at RVCE(batch 2027). email: shasedujois@gmail.com LinkedIn: https://www.linkedin.com/in/shashanka-jois-chessmate/
   function performLogin(data, onSuccess, onFail) {
     if (!data.username || !data.password) {
       if (onFail) onFail("No credentials configured. Please enter them in the extension popup.");
@@ -483,186 +542,376 @@
     }
   }
 
-  // --- Reactive State Machine Handlers ---
-  let activeCountdownInterval = null;
-  let activeConnectingTimeout = null;
+  // --- Listen to Verified /live Keepalive Results from Page Bridge ---
+  window.addEventListener("RVCE_LIVE_REFRESH_RESULT", (ev) => {
+    const detail = (ev && ev.detail) || {};
+    const ack = String(detail.ack || "").toLowerCase();
+    console.log("[RVCE Auto-Login] Verified /live result:", ack, detail.message || "");
 
+    if (ack === "ack") {
+      cachedRefreshNote = "ACK";
+      chrome.storage.local.set({
+        lastKeepalive: Date.now(),
+        consecutiveFailures: 0,
+        lastWatchdogStatus: "LIVE",
+        lastWatchdogDetail: "Sophos /live acknowledged (ack).",
+        lastWatchdogTime: Date.now()
+      });
+      notifyToolbar("LIVE");
+    } else if (ack === "live_off") {
+      cachedRefreshNote = "live_off";
+      // Update lastKeepalive so active multi-day sessions do not silently disarm after 12h
+      chrome.storage.local.set({
+        lastKeepalive: Date.now(),
+        lastWatchdogStatus: "LIVE",
+        lastWatchdogDetail: "Sophos live_off; session tab active.",
+        lastWatchdogTime: Date.now()
+      });
+      notifyToolbar("LIVE");
+    } else if (ack === "nack" || ack === "login_again") {
+      cachedRefreshNote = "Re-auth...";
+      notifyToolbar("RETRYING");
+      // Trigger immediate background login or transition once DOM updates
+      if (chrome.runtime && chrome.runtime.sendMessage) {
+        chrome.runtime.sendMessage({ action: "runHealthCheckNow", forceLoginProbe: true }, () => {
+          void chrome.runtime.lastError;
+        });
+      }
+    } else {
+      cachedRefreshNote = "Retry soon";
+      notifyToolbar("RETRYING");
+    }
+
+    if (currentState === "ACTIVE" && activeRefreshFn) {
+      injectKeepaliveBadge(remainingSeconds, activeRefreshFn, cachedGatewayLabel, cachedRefreshNote);
+    }
+  });
+
+  // --- Reactive State Machine Handlers ---
   function handleLogoutRecovery() {
     console.log("[RVCE State Machine] Entering State: LOGOUT_RECOVERY");
+    clearAllActionTimers();
     removeKeepaliveBadge();
+    notifyToolbar("RETRYING");
 
     let attempts = 0;
-    const banner = injectTopBanner("🔄 Session logged out. Reconnecting to RVCE WiFi...", "#28a745", "pointer");
+    const banner = injectTopBanner("Session logged out. Reconnecting to RVCE WiFi...", "#28a745", "pointer");
 
-    const endpoints = [
-      "http://1.1.1.1",
-      "http://connectivitycheck.gstatic.com/generate_204",
-      "http://1.0.0.1",
-      "http://www.msftconnecttest.com/redirect"
-    ];
+    const scheduleNextAttempt = () => {
+      const idx = Math.min(attempts - 1, LOGOUT_RETRY_SECONDS.length - 1);
+      const waitSec = LOGOUT_RETRY_SECONDS[Math.max(0, idx)];
+      if (activeLogoutTimer) clearTimeout(activeLogoutTimer);
+      activeLogoutTimer = setTimeout(attemptRecovery, waitSec * 1000);
+      banner.textContent = `Reconnecting to RVCE WiFi (Attempt #${attempts}, next retry in ${waitSec}s)... Click to force now`;
+    };
 
     const attemptRecovery = () => {
+      if (currentState !== "LOGOUT") return;
       attempts++;
       console.log(`[RVCE State Machine] Recovery attempt #${attempts}. Cancelling hanging requests...`);
 
       try {
         window.stop();
-      } catch (e) {
-        console.log("[RVCE State Machine] window.stop failed:", e);
-      }
+      } catch (e) {}
 
-      banner.textContent = attempts > 1
-        ? `🔄 Reconnecting to RVCE WiFi (Retrying #${attempts})... Click to force retry`
-        : "🔄 Session logged out. Reconnecting to RVCE WiFi...";
-
-      const targetUrl = endpoints[(attempts - 1) % endpoints.length];
+      const targetUrl = RECOVERY_ENDPOINTS[(attempts - 1) % RECOVERY_ENDPOINTS.length];
+      scheduleNextAttempt();
 
       setTimeout(() => {
+        if (currentState !== "LOGOUT") return;
         try {
           window.location.replace(targetUrl);
         } catch (e) {
           window.location.href = targetUrl;
         }
-      }, 50);
+      }, 100);
     };
 
-    banner.addEventListener("click", attemptRecovery);
-    setTimeout(attemptRecovery, 400);
+    banner.addEventListener("click", () => {
+      if (activeLogoutTimer) clearTimeout(activeLogoutTimer);
+      attemptRecovery();
+    });
+    activeLogoutTimer = setTimeout(attemptRecovery, 400);
   }
 
   function handleSessionActive() {
     console.log("[RVCE State Machine] Entering State: SESSION_ACTIVE");
-
+    clearAllActionTimers();
     removeTopBanner();
-    if (activeConnectingTimeout) {
-      clearTimeout(activeConnectingTimeout);
-      activeConnectingTimeout = null;
-    }
+
+    connectAttemptCount = 0;
+    transientRetryCount = 0;
+    lastKnownAuthErrorKey = "";
 
     sessionStorage.setItem("rvce_session_armed", "true");
-    chrome.storage.local.set({ sessionArmed: true, lastKeepalive: Date.now() });
+    chrome.storage.local.set({
+      sessionArmed: true,
+      lastKeepalive: Date.now(),
+      consecutiveFailures: 0,
+      authLockedOut: false,
+      lastWatchdogStatus: "LIVE",
+      lastWatchdogTime: Date.now()
+    });
+    notifyToolbar("LIVE");
 
-    const isSophos = window.location.href.includes("httpclient.html") || !!document.getElementById("loginbutton");
-    const gatewayLabel = isSophos ? "Sophos" : "Fortinet";
+    const isSophos = isSophosContext();
+    cachedGatewayLabel = isSophos ? "Sophos" : "Fortinet";
+    cachedRefreshNote = "";
 
     chrome.storage.local.get(["refreshInterval", "username"], (result) => {
-      const intervalMinutes = (result.refreshInterval && result.refreshInterval >= 1) ? result.refreshInterval : 5;
-      let remainingSeconds = intervalMinutes * 60;
+      const parsed = parseInt(result.refreshInterval, 10);
+      cachedIntervalMinutes = (!isNaN(parsed) && parsed >= 1) ? Math.min(30, parsed) : DEFAULT_REFRESH_MINUTES;
+      remainingSeconds = cachedIntervalMinutes * 60;
+      lastKeepaliveTriggerMs = Date.now();
 
       const performRefresh = () => {
-        console.log("[RVCE Auto-Login] Performing keepalive refresh...");
-        remainingSeconds = intervalMinutes * 60;
-        injectKeepaliveBadge(remainingSeconds, performRefresh, gatewayLabel);
+        console.log("[RVCE Auto-Login] Performing verified keepalive refresh...");
+        remainingSeconds = cachedIntervalMinutes * 60;
+        lastKeepaliveTriggerMs = Date.now();
+        injectKeepaliveBadge(remainingSeconds, performRefresh, cachedGatewayLabel, cachedRefreshNote);
 
         const bridgeReady = Boolean(
           document.documentElement && document.documentElement.dataset.rvceBridgeReady === "1"
         );
+        const userVal = result.username || (document.getElementById("username") || {}).value || "";
 
         if (isSophos && !bridgeReady) {
-          const username = result.username || document.getElementById("username")?.value || "";
-          const pingUrl = `/live?mode=192&username=${encodeURIComponent(username.toLowerCase())}&a=${Date.now()}`;
-          fetch(pingUrl, { method: "GET" })
+          const escapedLower = String(userVal).replace(/'/g, "''").toLowerCase();
+          const pingUrl = `/live?mode=192&username=${encodeURIComponent(escapedLower)}&a=${Date.now()}&producttype=0`;
+          fetch(pingUrl, { method: "GET", cache: "no-store" })
             .then((res) => res.text())
-            .then((respText) => {
-              console.log("[RVCE Auto-Login] Sophos keepalive fallback response:", respText.substring(0, 100));
+            .then((xml) => {
+              const ack = extractXmlTag(xml, "ack").toLowerCase();
+              window.dispatchEvent(new CustomEvent("RVCE_LIVE_REFRESH_RESULT", { detail: { ok: true, ack } }));
             })
-            .catch(() => {});
+            .catch(() => {
+              window.dispatchEvent(new CustomEvent("RVCE_LIVE_REFRESH_RESULT", { detail: { ok: false, ack: "error" } }));
+            });
         } else {
-          window.dispatchEvent(new CustomEvent("RVCE_TRIGGER_REFRESH"));
+          window.dispatchEvent(new CustomEvent("RVCE_TRIGGER_REFRESH", { detail: { username: userVal } }));
         }
       };
 
-      injectKeepaliveBadge(remainingSeconds, performRefresh, gatewayLabel);
+      activeRefreshFn = performRefresh;
+      injectKeepaliveBadge(remainingSeconds, performRefresh, cachedGatewayLabel, cachedRefreshNote);
 
-      if (activeCountdownInterval) clearInterval(activeCountdownInterval);
       activeCountdownInterval = setInterval(() => {
-        remainingSeconds--;
+        const elapsedSec = Math.floor((Date.now() - lastKeepaliveTriggerMs) / 1000);
+        remainingSeconds = Math.max(0, cachedIntervalMinutes * 60 - elapsedSec);
         if (remainingSeconds <= 0) {
-          remainingSeconds = intervalMinutes * 60;
           performRefresh();
         } else {
-          injectKeepaliveBadge(remainingSeconds, performRefresh, gatewayLabel);
+          injectKeepaliveBadge(remainingSeconds, performRefresh, cachedGatewayLabel, cachedRefreshNote);
         }
       }, 1000);
     });
   }
 
-  function handleLoginPage() {
-    console.log("[RVCE State Machine] Entering State: LOGIN_PAGE");
-    removeKeepaliveBadge();
-    if (activeCountdownInterval) {
-      clearInterval(activeCountdownInterval);
-      activeCountdownInterval = null;
+  function handleAuthErrorOnLogin(errInfo, banner) {
+    const errKey = `${errInfo.kind}:${errInfo.text}`;
+    if (errKey === lastKnownAuthErrorKey && errInfo.kind === "permanent") return;
+    lastKnownAuthErrorKey = errKey;
+
+    if (activeConnectingTimeout) {
+      clearTimeout(activeConnectingTimeout);
+      activeConnectingTimeout = null;
     }
 
-    if (hasAuthError()) {
-      console.log("[RVCE State Machine] Auth failure detected. Disarming auto-login.");
+    if (errInfo.kind === "permanent") {
+      if (activeRetryTimer) {
+        clearTimeout(activeRetryTimer);
+        activeRetryTimer = null;
+      }
+      console.log("[RVCE State Machine] Permanent auth failure. Disarming auto-login:", errInfo.text);
       sessionStorage.removeItem("rvce_session_armed");
-      chrome.storage.local.set({ sessionArmed: false });
-      injectTopBanner("❌ Authentication Failed: Please check your credentials in the extension popup.", "#dc2626", "default");
+      chrome.storage.local.set({
+        sessionArmed: false,
+        authLockedOut: true,
+        lastWatchdogStatus: "AUTH_ERROR",
+        lastWatchdogDetail: errInfo.text,
+        lastWatchdogTime: Date.now()
+      });
+      notifyToolbar("AUTH_ERROR");
+      injectTopBanner(`Authentication Failed: ${errInfo.text}. Check credentials in popup.`, "#dc2626", "default");
       return;
     }
 
-    chrome.storage.local.get(["username", "password", "sessionArmed", "lastKeepalive"], (storageData) => {
-      const sessionArmedLocal = sessionStorage.getItem("rvce_session_armed") === "true";
-      const storageArmed = storageData.sessionArmed === true && (Date.now() - (storageData.lastKeepalive || 0) < 12 * 3600 * 1000);
-      const isArmed = sessionArmedLocal || storageArmed;
+    // Transient error (e.g. max login limit right after Wi-Fi roam) -> stay armed and retry with backoff
+    transientRetryCount++;
+    const idx = Math.min(transientRetryCount - 1, TRANSIENT_BACKOFF_SECONDS.length - 1);
+    const delaySec = TRANSIENT_BACKOFF_SECONDS[idx];
+    console.log(`[RVCE State Machine] Transient auth error (${errInfo.text}). Retrying #${transientRetryCount} in ${delaySec}s.`);
 
-      const banner = injectTopBanner("Auto-Continue", "#28a745", "pointer");
+    chrome.storage.local.set({
+      lastWatchdogStatus: "RETRYING",
+      lastWatchdogDetail: `${errInfo.text} (retry #${transientRetryCount} in ${delaySec}s)`,
+      lastWatchdogTime: Date.now()
+    });
+    notifyToolbar("RETRYING");
 
-      banner.addEventListener("mouseenter", () => {
-        if (banner.textContent === "Auto-Continue") banner.style.backgroundColor = "#218838";
-      });
-      banner.addEventListener("mouseleave", () => {
-        if (banner.textContent === "Auto-Continue") banner.style.backgroundColor = "#28a745";
-      });
+    const targetBanner = banner || injectTopBanner("", "#d97706", "pointer");
+    targetBanner.style.backgroundColor = "#d97706";
+    targetBanner.style.cursor = "pointer";
+    targetBanner.textContent = `${errInfo.text} — Auto-retrying (#${transientRetryCount}) in ${delaySec}s (click to retry now)`;
 
-      const executeLogin = () => {
-        banner.textContent = "Connecting to RVCE WiFi...";
-        banner.style.backgroundColor = "#16a34a";
+    if (activeRetryTimer) clearTimeout(activeRetryTimer);
+    activeRetryTimer = setTimeout(() => {
+      if (currentState === "LOGIN" && activeExecuteLoginFn) {
+        lastKnownAuthErrorKey = "";
+        activeExecuteLoginFn();
+      }
+    }, delaySec * 1000);
+  }
 
-        sessionStorage.setItem("rvce_session_armed", "true");
-        chrome.storage.local.set({ sessionArmed: true, lastKeepalive: Date.now() });
+  function handleLoginPage() {
+    console.log("[RVCE State Machine] Entering State: LOGIN_PAGE");
+    clearAllActionTimers();
+    removeKeepaliveBadge();
+    lastKnownAuthErrorKey = "";
+    activeExecuteLoginFn = null;
 
-        if (activeConnectingTimeout) clearTimeout(activeConnectingTimeout);
-        activeConnectingTimeout = setTimeout(() => {
-          if (isLoginPage()) {
-            console.log("[RVCE Auto-Login] Connection taking longer than expected. Enabling retry.");
-            banner.textContent = "⚠️ Still Connecting... Click to Retry";
+    chrome.storage.local.get(
+      ["username", "password", "sessionArmed", "lastKeepalive", "persistentMode", "authLockedOut"],
+      (storageData) => {
+        const banner = injectTopBanner("Auto-Continue", "#28a745", "pointer");
+
+        const initialErr = getAuthErrorInfo();
+        if (initialErr) {
+          handleAuthErrorOnLogin(initialErr, banner);
+          if (initialErr.kind === "permanent") return;
+        }
+
+        if (storageData.authLockedOut === true && !initialErr) {
+          injectTopBanner("Auto-login paused after invalid credentials. Update settings in popup.", "#dc2626", "default");
+          notifyToolbar("AUTH_ERROR");
+          return;
+        }
+
+        const sessionArmedLocal = sessionStorage.getItem("rvce_session_armed") === "true";
+        const storageArmed =
+          storageData.sessionArmed === true &&
+          (Date.now() - (storageData.lastKeepalive || 0) < SESSION_ARM_TTL_MS);
+        const isArmed = storageData.persistentMode === true || sessionArmedLocal || storageArmed;
+
+        banner.addEventListener("mouseenter", () => {
+          if (banner.textContent === "Auto-Continue") banner.style.backgroundColor = "#218838";
+        });
+        banner.addEventListener("mouseleave", () => {
+          if (banner.textContent === "Auto-Continue") banner.style.backgroundColor = "#28a745";
+        });
+
+        const executeLogin = () => {
+          if (activeRetryTimer) {
+            clearTimeout(activeRetryTimer);
+            activeRetryTimer = null;
+          }
+          if (activeConnectingTimeout) {
+            clearTimeout(activeConnectingTimeout);
+            activeConnectingTimeout = null;
+          }
+
+          connectAttemptCount++;
+          banner.textContent = connectAttemptCount > 1
+            ? `Connecting to RVCE WiFi (Attempt #${connectAttemptCount})...`
+            : "Connecting to RVCE WiFi...";
+          banner.style.backgroundColor = "#16a34a";
+          banner.style.cursor = "pointer";
+
+          sessionStorage.setItem("rvce_session_armed", "true");
+          chrome.storage.local.set({ sessionArmed: true, lastKeepalive: Date.now() });
+          notifyToolbar("RETRYING");
+
+          activeConnectingTimeout = setTimeout(() => {
+            if (!isLoginPage()) return;
+            const err = getAuthErrorInfo();
+            if (err) {
+              handleAuthErrorOnLogin(err, banner);
+              return;
+            }
+            const idx = Math.min(connectAttemptCount - 1, CONNECT_BACKOFF_SECONDS.length - 1);
+            const delaySec = CONNECT_BACKOFF_SECONDS[idx];
+            console.log(`[RVCE Auto-Login] Still on login page. Scheduling auto-retry in ${delaySec}s.`);
+            banner.textContent = `Still connecting... Auto-retrying in ${delaySec}s (click to retry now)`;
             banner.style.backgroundColor = "#d97706";
-          }
-        }, 8000);
+            activeRetryTimer = setTimeout(() => {
+              if (currentState === "LOGIN") executeLogin();
+            }, delaySec * 1000);
+          }, 8000);
 
-        performLogin(
-          storageData,
-          () => {
-            banner.textContent = "Connecting to RVCE WiFi...";
-          },
-          (errMessage) => {
-            alert(errMessage);
-            banner.textContent = "Auto-Continue";
-            banner.style.backgroundColor = "#28a745";
-            sessionStorage.removeItem("rvce_session_armed");
-            chrome.storage.local.set({ sessionArmed: false });
-          }
-        );
-      };
+          performLogin(
+            storageData,
+            () => {},
+            (errMessage) => {
+              if (activeConnectingTimeout) clearTimeout(activeConnectingTimeout);
+              banner.textContent = `${errMessage} (click to retry)`;
+              banner.style.backgroundColor = "#d97706";
+              sessionStorage.removeItem("rvce_session_armed");
+              chrome.storage.local.set({ sessionArmed: false });
+            }
+          );
+        };
 
-      banner.addEventListener("click", executeLogin);
+        activeExecuteLoginFn = executeLogin;
+        banner.addEventListener("click", () => {
+          lastKnownAuthErrorKey = "";
+          executeLogin();
+        });
 
-      if (isArmed) {
-        console.log("[RVCE State Machine] State: AUTO_RECONNECT (Session armed). Auto-pressing in 600ms.");
-        setTimeout(executeLogin, 600);
-      } else {
-        console.log("[RVCE State Machine] State: COLD_START_LOGIN. Waiting for single user click.");
+        if (isArmed && !initialErr) {
+          console.log("[RVCE State Machine] State: AUTO_RECONNECT. Auto-pressing in 600ms.");
+          activeRetryTimer = setTimeout(executeLogin, 600);
+        } else if (!initialErr) {
+          console.log("[RVCE State Machine] State: COLD_START_LOGIN. Waiting for single user click.");
+        }
+      }
+    );
+  }
+
+  // --- React to updated credentials / clear from popup ---
+  if (chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName !== "local") return;
+      if (changes.authLockedOut && changes.authLockedOut.newValue === false && currentState === "LOGIN") {
+        lastKnownAuthErrorKey = "";
+        transientRetryCount = 0;
+        currentState = null;
+        scheduleStateCheck();
       }
     });
   }
 
-  // --- Live Reactive State Machine Controller ---
-  let currentState = null; // "LOGIN", "ACTIVE", "LOGOUT"
-  let debouncedStateCheck = null;
+  // --- Clear Session Message Listener (fixes popup.js sessionStorage bug) ---
+  if (chrome.runtime && chrome.runtime.onMessage) {
+    chrome.runtime.onMessage.addListener((message) => {
+      if (message && message.action === "clearSessionState") {
+        clearAllActionTimers();
+        sessionStorage.removeItem("rvce_session_armed");
+        currentState = null;
+        connectAttemptCount = 0;
+        transientRetryCount = 0;
+        lastKnownAuthErrorKey = "";
+        removeKeepaliveBadge();
+        removeTopBanner();
+        console.log("[RVCE State Machine] Cleared session state from popup request.");
+      }
+    });
+  }
 
+  // --- Edge Sleeping Tabs Wake-Up Handler ---
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      runReactiveStateMachine();
+      if (
+        currentState === "ACTIVE" &&
+        activeRefreshFn &&
+        Date.now() - lastKeepaliveTriggerMs >= cachedIntervalMinutes * 60 * 1000
+      ) {
+        activeRefreshFn();
+      }
+    }
+  });
+
+  // --- Live Reactive State Machine Controller ---
   function runReactiveStateMachine() {
     ensureBridgeLoaded();
 
@@ -680,18 +929,10 @@
       if (currentState !== "LOGIN") {
         currentState = "LOGIN";
         handleLoginPage();
-      } else if (hasAuthError()) {
-        // Handle AJAX auth failure arriving while already on LOGIN_PAGE (e.g. Sophos States.REJECTED)
-        const banner = document.getElementById("rvce-auto-banner");
-        if (!banner || !banner.textContent.includes("Authentication Failed")) {
-          if (activeConnectingTimeout) {
-            clearTimeout(activeConnectingTimeout);
-            activeConnectingTimeout = null;
-          }
-          console.log("[RVCE State Machine] AJAX Auth failure detected. Disarming auto-login.");
-          sessionStorage.removeItem("rvce_session_armed");
-          chrome.storage.local.set({ sessionArmed: false });
-          injectTopBanner("❌ Authentication Failed: Check credentials or session limit.", "#dc2626", "default");
+      } else {
+        const errInfo = getAuthErrorInfo();
+        if (errInfo) {
+          handleAuthErrorOnLogin(errInfo, document.getElementById("rvce-auto-banner"));
         }
       }
     }

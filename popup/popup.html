@@ -8,15 +8,15 @@
     <style>
         body {
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-            width: 320px;
-            padding: 16px;
+            width: 336px;
+            padding: 15px;
             margin: 0;
             background-color: #f8fafc;
             color: #1e293b;
         }
         h2 {
-            margin: 0 0 6px;
-            font-size: 1.15rem;
+            margin: 0 0 4px;
+            font-size: 1.12rem;
             color: #0f172a;
             display: flex;
             align-items: center;
@@ -31,27 +31,84 @@
             border-radius: 4px;
         }
         .subtitle {
-            font-size: 0.78rem;
+            font-size: 0.76rem;
             color: #64748b;
-            margin-bottom: 12px;
+            margin-bottom: 10px;
+        }
+        .health-card {
+            background: #ffffff;
+            border: 1px solid #cbd5e1;
+            border-radius: 6px;
+            padding: 8px 10px;
+            margin-bottom: 10px;
+            font-size: 0.75rem;
+        }
+        .health-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+        }
+        .health-pill {
+            font-weight: 700;
+            font-size: 0.7rem;
+            padding: 2px 7px;
+            border-radius: 10px;
+            background: #e2e8f0;
+            color: #334155;
+        }
+        .health-pill.live {
+            background: #dcfce7;
+            color: #15803d;
+        }
+        .health-pill.warn {
+            background: #fef3c7;
+            color: #b45309;
+        }
+        .health-pill.err {
+            background: #fee2e2;
+            color: #b91c1c;
+        }
+        .health-detail {
+            margin-top: 4px;
+            color: #475569;
+            font-size: 0.71rem;
+            line-height: 1.3;
+        }
+        .btn-check {
+            margin-top: 6px;
+            width: 100%;
+            padding: 5px 8px;
+            background: #eff6ff;
+            border: 1px solid #bfdbfe;
+            color: #1d4ed8;
+            border-radius: 5px;
+            font-size: 0.74rem;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .btn-check:hover {
+            background: #dbeafe;
         }
         .form-group {
-            margin-bottom: 10px;
+            margin-bottom: 9px;
         }
         label {
             display: block;
-            font-size: 0.8rem;
+            font-size: 0.79rem;
             font-weight: 600;
             color: #475569;
-            margin-bottom: 4px;
+            margin-bottom: 3px;
         }
-        input {
+        input[type="text"],
+        input[type="password"],
+        input[type="number"] {
             width: 100%;
-            padding: 8px 10px;
+            padding: 7px 9px;
             box-sizing: border-box;
             border: 1px solid #cbd5e1;
             border-radius: 6px;
-            font-size: 0.9rem;
+            font-size: 0.88rem;
             background: #ffffff;
             transition: border-color 0.2s;
         }
@@ -60,12 +117,26 @@
             border-color: #2563eb;
             box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15);
         }
+        .toggle-row {
+            display: flex;
+            align-items: flex-start;
+            gap: 8px;
+            font-size: 0.76rem;
+            color: #334155;
+            margin-bottom: 6px;
+            cursor: pointer;
+            font-weight: 500;
+        }
+        .toggle-row input[type="checkbox"] {
+            margin-top: 2px;
+            cursor: pointer;
+        }
         .presets-row {
             display: flex;
             flex-wrap: wrap;
             gap: 5px;
-            margin-top: 6px;
-            margin-bottom: 4px;
+            margin-top: 5px;
+            margin-bottom: 3px;
         }
         .btn-preset {
             flex: 1 1 auto;
@@ -73,7 +144,7 @@
             background: #f1f5f9;
             border: 1px solid #cbd5e1;
             border-radius: 4px;
-            font-size: 0.68rem;
+            font-size: 0.67rem;
             font-weight: 600;
             color: #475569;
             cursor: pointer;
@@ -98,9 +169,9 @@
             border: none;
             border-radius: 6px;
             font-weight: 600;
-            font-size: 0.88rem;
+            font-size: 0.87rem;
             cursor: pointer;
-            margin-top: 6px;
+            margin-top: 5px;
             transition: background 0.2s;
         }
         .btn-primary:hover {
@@ -108,50 +179,59 @@
         }
         .btn-secondary {
             width: 100%;
-            padding: 8px;
+            padding: 7px;
             background: transparent;
             color: #dc2626;
             border: 1px solid #fecaca;
             border-radius: 6px;
-            font-size: 0.82rem;
+            font-size: 0.8rem;
             cursor: pointer;
-            margin-top: 8px;
+            margin-top: 7px;
             transition: all 0.2s;
         }
         .btn-secondary:hover {
             background: #fee2e2;
         }
         #status {
-            font-size: 0.82rem;
+            font-size: 0.79rem;
             padding: 6px 8px;
             border-radius: 4px;
-            margin-bottom: 10px;
+            margin-bottom: 9px;
             background: #e0f2fe;
             color: #0369a1;
             line-height: 1.3;
         }
+        .edge-tip {
+            margin-top: 9px;
+            padding: 6px 8px;
+            background: #f1f5f9;
+            border-radius: 5px;
+            font-size: 0.69rem;
+            color: #475569;
+            line-height: 1.3;
+        }
         .footer {
-            margin-top: 12px;
-            font-size: 0.72rem;
-            color: #94a3b8;
+            margin-top: 9px;
+            font-size: 0.7rem;
+            color: #64748b;
             text-align: center;
+            line-height: 1.3;
         }
         .btn-text {
             background: none;
             border: none;
             color: #2563eb;
-            font-size: 0.72rem;
+            font-size: 0.71rem;
             font-weight: 600;
             cursor: pointer;
             padding: 0;
             text-decoration: underline;
         }
         .field-hint {
-            font-size: 0.72rem;
+            font-size: 0.7rem;
             color: #64748b;
             margin-top: 3px;
         }
-        /* Warning Confirmation Modal */
         .modal-overlay {
             position: fixed;
             top: 0;
@@ -180,9 +260,6 @@
             font-weight: 700;
             color: #92400e;
             margin-bottom: 8px;
-            display: flex;
-            align-items: center;
-            gap: 6px;
         }
         .modal-body {
             font-size: 0.78rem;
@@ -219,24 +296,34 @@
 </head>
 <body>
     <h2>
-        <span>📶 RVCE Auto-Login</span>
-        <span id="extVersion" class="badge-version">v2.4.0</span>
+        <span>RVCE Auto-Login</span>
+        <span id="extVersion" class="badge-version">v2.5.0</span>
     </h2>
-    <div class="subtitle">Autonomous Keepalive & Auto-Connect Engine</div>
+    <div class="subtitle">Edge &amp; Chrome Multi-Day Keepalive Engine</div>
+
+    <div class="health-card">
+        <div class="health-row">
+            <strong>Watchdog Status</strong>
+            <span id="watchdogBadge" class="health-pill">IDLE</span>
+        </div>
+        <div id="watchdogDetail" class="health-detail">Waiting for first check...</div>
+        <button type="button" id="checkNow" class="btn-check">Check / Reconnect Now</button>
+    </div>
+
     <div id="status">Loading configuration...</div>
-    
+
     <div class="form-group">
         <label for="username">Username</label>
-        <input type="text" id="username" placeholder="WiFi Username">
+        <input type="text" id="username" placeholder="WiFi Username" autocomplete="username">
     </div>
 
     <div class="form-group">
         <label for="password">Password</label>
-        <input type="password" id="password" placeholder="WiFi Password">
+        <input type="password" id="password" placeholder="WiFi Password" autocomplete="current-password">
     </div>
 
     <div class="form-group">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 3px;">
             <label for="portalIp" style="margin-bottom: 0;">Portal Gateway Domain / IP</label>
             <button type="button" id="resetIp" class="btn-text" title="Reset to official RVCE portal">Reset Default</button>
         </div>
@@ -246,29 +333,43 @@
             <button type="button" id="presetSophos" class="btn-preset">172.16.0.4:8090</button>
             <button type="button" id="presetFortinet" class="btn-preset">172.16.0.2:1003</button>
         </div>
-        <div class="field-hint">Supports official rvce-fw domain, Sophos IP, Fortinet, or any custom host.</div>
+        <div class="field-hint">Use rvce-fw.rvce.edu.in:8090 for valid HTTPS TLS verification.</div>
     </div>
 
     <div class="form-group">
-        <label for="refreshInterval">Keepalive Refresh Interval (minutes)</label>
-        <input type="number" id="refreshInterval" min="1" max="30" value="5">
+        <label for="refreshInterval">Keepalive Interval (minutes, 1-30)</label>
+        <input type="number" id="refreshInterval" min="1" max="30" value="3">
+        <div class="field-hint">Default 3 min matches Sophos liveReqTimeInJS (180s).</div>
+    </div>
+
+    <div class="form-group">
+        <label class="toggle-row">
+            <input type="checkbox" id="backgroundKeepalive" checked>
+            <span>Background Watchdog (runs via service-worker alarms even if portal tab closes or sleeps)</span>
+        </label>
+        <label class="toggle-row">
+            <input type="checkbox" id="persistentMode">
+            <span>Always Auto-Reconnect (stays armed past 12h for 4+ day unattended runs)</span>
+        </label>
     </div>
 
     <button id="save" class="btn-primary">Save Settings</button>
     <button id="clear" class="btn-secondary">Clear Saved Credentials</button>
-    
-    <div class="footer">Credentials are stored encrypted locally in Chrome.</div>
+
+    <div class="edge-tip">
+        <strong>Edge tip:</strong> Add <code>rvce-fw.rvce.edu.in</code> under
+        <em>Settings &gt; System and performance &gt; Never put these sites to sleep</em>.
+    </div>
+
+    <div class="footer">Stored locally in browser storage (unencrypted JSON on disk). Zero external servers or telemetry.</div>
 
     <!-- IP Change Warning Modal -->
     <div id="ipWarningModal" class="modal-overlay hidden">
         <div class="modal-box">
-            <div class="modal-title">⚠️ Change Portal Gateway?</div>
-            <div class="modal-body" id="modalBodyText">
-                The standard RVCE campus portals are <strong>rvce-fw.rvce.edu.in:8090</strong>, <strong>172.16.0.4:8090</strong>, and <strong>172.16.0.2:1003</strong>.<br><br>
-                Only change this if your network gateway uses a different captive portal address.
-            </div>
+            <div class="modal-title">Change Portal Gateway?</div>
+            <div class="modal-body" id="modalBodyText"></div>
             <div class="modal-actions">
-                <button type="button" id="confirmIpChange" class="btn-modal-confirm">Proceed & Save</button>
+                <button type="button" id="confirmIpChange" class="btn-modal-confirm">Proceed &amp; Save</button>
                 <button type="button" id="cancelIpChange" class="btn-modal-cancel">Keep Previous</button>
             </div>
         </div>
